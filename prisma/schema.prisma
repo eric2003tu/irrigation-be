@@ -1,0 +1,156 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// One ESP32 field node
+model Device {
+  id          String        @id // e.g. "esp32-field-01"
+  name        String?
+  createdAt   DateTime      @default(now()) @map("created_at")
+  lastSeen    DateTime?     @map("last_seen")
+  config      Json? // only the settings changed from the defaults in src/devices/device-config.ts
+  readings    Reading[]
+  commands    PumpCommand[]
+  predictions Prediction[]
+  irrigations Irrigation[]
+  alerts      Alert[]
+
+  @@map("devices")
+}
+
+// One record per minute from the ESP32
+model Reading {
+  id          BigInt   @id @default(autoincrement())
+  deviceId    String   @map("device_id")
+  ts          DateTime @default(now())
+  tempC       Float?   @map("temp_c")
+  humPct      Float?   @map("hum_pct")
+  lightLux    Float?   @map("light_lux")
+  soilPct     Float?   @map("soil_pct")
+  tankPct     Float?   @map("tank_pct")
+  pumpOn      Boolean  @default(false) @map("pump_on")
+  state       String? // NO_ACTION, IRRIGATE_SOON, IRRIGATE_NOW, LOCKED
+  sensorFault Boolean  @default(false) @map("sensor_fault")
+  uid         String? // id given by the ESP32, so a reading sent twice is stored once
+
+  device Device @relation(fields: [deviceId], references: [id])
+
+  @@unique([deviceId, uid])
+  @@index([deviceId, ts])
+  @@map("readings")
+}
+
+enum PumpMode {
+  ON
+  OFF
+  AUTO
+}
+
+enum CommandSource {
+  MANUAL // dashboard
+  PREDICTION // Python job
+}
+
+enum CommandResult {
+  STARTED // the pump was started
+  REFUSED // not safe or not needed, see reason
+}
+
+// Commands the ESP32 picks up from GET /devices/:id/sync (or the older GET /command)
+model PumpCommand {
+  id         Int            @id @default(autoincrement())
+  deviceId   String         @map("device_id")
+  mode       PumpMode
+  source     CommandSource  @default(MANUAL)
+  createdAt  DateTime       @default(now()) @map("created_at")
+  expiresAt  DateTime?      @map("expires_at")
+  consumedAt DateTime?      @map("consumed_at") // set when the ESP32 has received an ON
+  result     CommandResult? // what the ESP32 did with an ON
+  reason     String? // why an ON was refused
+
+  device      Device       @relation(fields: [deviceId], references: [id])
+  irrigations Irrigation[]
+
+  @@index([deviceId, createdAt])
+  @@map("pump_commands")
+}
+
+// 30-minute soil moisture forecasts written by the Python job
+model Prediction {
+  id           Int      @id @default(autoincrement())
+  deviceId     String   @map("device_id")
+  createdAt    DateTime @default(now()) @map("created_at")
+  targetTs     DateTime @map("target_ts")
+  horizonMin   Int      @default(30) @map("horizon_min")
+  soilPctPred  Float    @map("soil_pct_pred")
+  modelVersion String   @map("model_version")
+
+  device Device @relation(fields: [deviceId], references: [id])
+
+  @@index([deviceId, targetTs])
+  @@map("predictions")
+}
+
+enum IrrigationSource {
+  RULE // the ESP32 decided by itself
+  MANUAL // ON from the dashboard
+  PREDICTION // ON from rule 5
+}
+
+enum StopReason {
+  TARGET_REACHED
+  MAX_TIME
+  TANK_EMPTY
+  SENSOR_FAULT
+  CANCELLED // OFF was pressed while the pump was running
+}
+
+// One pump run, sent by the ESP32 when the pump stops
+model Irrigation {
+  id          Int              @id @default(autoincrement())
+  deviceId    String           @map("device_id")
+  startedAt   DateTime         @map("started_at")
+  durationSec Int              @map("duration_sec")
+  source      IrrigationSource
+  commandId   Int?             @map("command_id")
+  soilBefore  Float?           @map("soil_before")
+  soilAfter   Float?           @map("soil_after")
+  stopReason  StopReason       @map("stop_reason")
+  uid         String?
+
+  device  Device       @relation(fields: [deviceId], references: [id])
+  command PumpCommand? @relation(fields: [commandId], references: [id])
+
+  @@unique([deviceId, uid])
+  @@index([deviceId, startedAt])
+  @@map("irrigations")
+}
+
+enum AlertType {
+  TANK_EMPTY
+  SOIL_CRITICAL
+  SOIL_SENSOR_FAULT
+  DHT_SENSOR_FAULT
+  PUMP_NO_EFFECT
+  DEVICE_OFFLINE
+}
+
+// A problem is one row: opened when it starts, resolved when it is over
+model Alert {
+  id         Int       @id @default(autoincrement())
+  deviceId   String    @map("device_id")
+  type       AlertType
+  message    String
+  openedAt   DateTime  @default(now()) @map("opened_at")
+  resolvedAt DateTime? @map("resolved_at")
+
+  device Device @relation(fields: [deviceId], references: [id])
+
+  @@index([deviceId, resolvedAt])
+  @@map("alerts")
+}
