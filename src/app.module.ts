@@ -11,6 +11,7 @@ import { IrrigationsModule } from './irrigations/irrigations.module';
 import { CommandModule } from './command/command.module';
 import { PredictionsModule } from './predictions/predictions.module';
 import { StatsModule } from './stats/stats.module';
+import { SensorsModule } from './sensors/sensors.module';
 import { HealthController } from './health.controller';
 
 @Module({
@@ -25,6 +26,7 @@ import { HealthController } from './health.controller';
     CommandModule,
     PredictionsModule,
     StatsModule,
+    SensorsModule,
   ],
   controllers: [HealthController],
   providers: [{ provide: APP_FILTER, useClass: DatabaseErrorFilter }],
