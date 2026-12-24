@@ -8,9 +8,9 @@ export const STATES = ['NO_ACTION', 'IRRIGATE_SOON', 'IRRIGATE_NOW', 'LOCKED'] a
 
 /** One value with the id of the sensor that measured it. */
 export class SensorValueDto {
-  @ApiProperty({ example: 'SOIL-01', description: 'An id the device listed with PUT /devices/:id/sensors' })
+  @ApiProperty({ example: 'esp32-field-01/soil-cap', description: 'An id the device listed (PUT /devices/:id/sensors or POST /sensors/register)' })
   @IsString()
-  @MaxLength(32)
+  @MaxLength(64)
   id: string;
 
   @ApiPropertyOptional({ example: 1520, nullable: true, description: 'What the sensor gave before conversion (ADC count, or tenths for the DHT22)' })
@@ -22,6 +22,12 @@ export class SensorValueDto {
   @IsOptional()
   @IsNumber()
   value?: number | null;
+
+  @ApiPropertyOptional({ example: 'ok', description: 'What the ESP32 thinks of the value (ok, stale, missing, fault: ...). Not stored' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(60)
+  quality?: string;
 }
 
 /** The sensor values of one reading (snake_case). null = sensor failed. */
