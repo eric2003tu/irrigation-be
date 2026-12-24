@@ -8,5 +8,6 @@ import { IrrigationsService } from './irrigations.service';
   imports: [DevicesModule, AlertsModule],
   controllers: [IrrigationsController],
   providers: [IrrigationsService],
+  exports: [IrrigationsService],
 })
 export class IrrigationsModule {}
