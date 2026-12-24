@@ -169,6 +169,7 @@ test('with API_KEY set, nobody can move the pump or store data without it', { sk
   assert.equal((await call('POST', '/pump', { device_id: id, mode: 'ON' }, null)).status, 401);
   assert.equal((await call('POST', '/readings', { device_id: id, ...values() }, 'wrong')).status, 401);
   assert.equal((await call('GET', `/devices/${id}/sync`, undefined, null)).status, 401);
+  assert.equal((await call('PUT', `/devices/${id}/sensors`, { sensors: [] }, null)).status, 401);
   assert.equal((await call('GET', '/devices', undefined, null)).status, 200);
 });
 
@@ -195,6 +196,78 @@ test('readings come back exactly as they were sent, and after_id gives only the 
   assert.deepEqual(all.map(back), [Object.values(sent), [24.9, 71.2, 36836, null, null, false, 'IRRIGATE_NOW', false]]);
   const { data: fresh } = await call('GET', `/readings?device_id=${id}&after_id=${first.id}`);
   assert.deepEqual(fresh, all.slice(1));
+});
+
+// The five sensors of the field node. Sensor ids are unique over all devices, so every test makes its own.
+const sensorList = (id, change = {}) => [
+  { id: `${id}-T`, kind: 'TEMP', name: 'Air temperature', model: 'DHT22', pin: 'GPIO 16', raw_unit: '0.1 °C', unit: '°C', formula: '°C = raw / 10 + offset', calibration: { offset_c: 0.4 } },
+  { id: `${id}-H`, kind: 'HUM', name: 'Air humidity', model: 'DHT22', pin: 'GPIO 16', raw_unit: '0.1 %', unit: '%', formula: '% = raw / 10 + offset' },
+  { id: `${id}-S`, kind: 'SOIL', name: 'Soil moisture', model: 'Capacitive v1.2', pin: 'GPIO 34', raw_unit: 'ADC 0-4095', unit: '%', formula: '(dry - raw) * 100 / (dry - wet)', calibration: { dry_raw: 3650, wet_raw: 1350 }, calibrated_at: '2026-12-19T10:00:00Z' },
+  { id: `${id}-L`, kind: 'LIGHT', name: 'Light', model: 'GL5528 LDR', pin: 'GPIO 35', raw_unit: 'ADC 0-4095', unit: 'lux', formula: 'lux = 10^((log10(R) - b) / m)' },
+  { id: `${id}-W`, kind: 'TANK', name: 'Water level', model: 'Water level sensor', pin: 'GPIO 32', raw_unit: 'ADC 0-4095', unit: '%', formula: '(raw - empty) * 100 / (full - empty)' },
+].map((s) => ({ ...s, ...change[s.kind] }));
+
+test('each value is stored under the sensor that measured it, with its raw number and one time for all', { skip }, async () => {
+  const id = newDevice();
+  const put = await call('PUT', `/devices/${id}/sensors`, { sensors: sensorList(id) });
+  assert.equal(put.status, 200);
+  assert.deepEqual(put.data.map((s) => s.kind), ['TEMP', 'HUM', 'SOIL', 'LIGHT', 'TANK']);
+
+  const ts = new Date(Date.now() - 1500).toISOString();
+  const sensors = [ // any order: the id says where each value goes
+    { id: `${id}-W`, raw: 512, value: 51 }, { id: `${id}-S`, raw: 1520, value: 92.6 }, { id: `${id}-T`, raw: 265, value: 26.9 },
+    { id: `${id}-L`, raw: 1803, value: 84 }, { id: `${id}-H`, raw: 667, value: null },
+  ];
+  assert.equal((await call('POST', '/readings', { device_id: id, ts, sensors, pump_on: false, state: 'NO_ACTION' })).status, 201);
+  await call('POST', '/readings', { device_id: id, ...values() }); // the older format still works, without raw numbers
+
+  const [r, old] = (await call('GET', `/readings?device_id=${id}`)).data;
+  assert.equal(r.ts, ts);
+  assert.deepEqual([r.tempC, r.humPct, r.soilPct, r.lightLux, r.tankPct], [26.9, null, 92.6, 84, 51]);
+  assert.deepEqual([r.tempRaw, r.humRaw, r.soilRaw, r.lightRaw, r.tankRaw], [265, 667, 1520, 1803, 512]);
+  assert.deepEqual([old.soilPct, old.soilRaw], [40, null]);
+
+  const summary = (await call('GET', `/readings/summary?device_id=${id}`)).data;
+  assert.deepEqual([summary.total, summary.with_raw.total, summary.with_raw.first_ts], [2, 1, ts]);
+
+  // A calibration sends the list again; the newest reading is the old-format one, so it has no raw numbers
+  await call('PUT', `/devices/${id}/sensors`, { sensors: sensorList(id, { TEMP: { calibration: { offset_c: -0.2 }, calibrated_at: ts } }) });
+  const list = (await call('GET', `/devices/${id}/sensors`)).data;
+  assert.deepEqual(list[0].calibration, { offset_c: -0.2 });
+  assert.equal(list[0].calibrated_at, ts);
+  assert.deepEqual(list[2].latest.raw, null);
+  assert.deepEqual(list[2].latest.value, 40);
+});
+
+test('unknown or mixed-up sensor ids are refused, so no value lands in the wrong column', { skip }, async () => {
+  const id = newDevice();
+  const other = newDevice();
+  assert.equal((await call('PUT', `/devices/${id}/sensors`, { sensors: sensorList(id) })).status, 200);
+  const send = (body) => call('POST', '/readings', { device_id: id, pump_on: false, ...body });
+
+  const unknown = await send({ sensors: [{ id: 'SOIL-99', raw: 1500, value: 50 }] });
+  assert.equal(unknown.status, 400);
+  assert.match(unknown.data.message, /Unknown sensor id SOIL-99/);
+  assert.equal((await send({ sensors: [{ id: `${id}-S`, raw: 1500, value: 50 }], soil_pct: 50 })).status, 400); // both formats at once
+  assert.equal((await send({ sensors: [{ id: `${id}-S`, raw: 1500, value: 50 }, { id: `${id}-S`, raw: 1501, value: 50 }] })).status, 400);
+  assert.equal((await send({ sensors: [{ id: `${id}-S`, raw: 5000, value: 50 }] })).status, 400); // no 12-bit ADC gives 5000
+  assert.equal((await send({ sensors: [{ id: `${id}-T`, raw: 265, value: 126.5 }] })).status, 400);
+  assert.equal((await send({ sensors: [{ id: `${id}-S`, raw: 1500.5, value: 50 }] })).status, 400);
+  assert.equal((await send({ ts: new Date(Date.now() + 3600_000).toISOString(), sensors: [{ id: `${id}-S`, raw: 1500, value: 50 }] })).status, 400);
+  // The sensors of another device are not this device's sensors
+  assert.equal((await call('PUT', `/devices/${other}/sensors`, { sensors: sensorList(other) })).status, 200);
+  assert.equal((await send({ sensors: [{ id: `${other}-S`, raw: 1500, value: 50 }] })).status, 400);
+  assert.equal((await call('GET', `/readings/summary?device_id=${id}`)).data.total, 0);
+
+  const twoSoil = sensorList(id).map((s) => (s.kind === 'TANK' ? { ...s, kind: 'SOIL' } : s));
+  assert.equal((await call('PUT', `/devices/${id}/sensors`, { sensors: twoSoil })).status, 400);
+  assert.equal((await call('PUT', `/devices/${id}/sensors`, { sensors: sensorList(other) })).status, 409); // ids of another device
+  assert.equal((await call('PUT', `/devices/${id}/sensors`, { sensors: [{ ...sensorList(id)[0], id: 'bad id!' }] })).status, 400);
+
+  // A sensor left out of a new list is gone
+  assert.equal((await call('PUT', `/devices/${id}/sensors`, { sensors: sensorList(id).slice(0, 4) })).status, 200);
+  assert.equal((await send({ sensors: [{ id: `${id}-W`, raw: 512, value: 51 }] })).status, 400);
+  assert.equal((await send({ sensors: [{ id: `${id}-S`, raw: 3650, value: 0 }] })).status, 201);
 });
 
 test('after the database dropped all connections, one round of requests gets 503 and the next works', { skip }, async () => {
