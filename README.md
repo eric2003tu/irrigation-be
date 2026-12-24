@@ -49,11 +49,22 @@ Open:
    only what changed, then every decision and pump run. `Sent to server: 1 reading` means it works;
    `Server not reachable at ...` means that the IP, the firewall or the API is the problem.
 
-### The program of our own board
+### The program of our own board (v9)
 `firmware/field_node/field_node.ino` is made for the board in the field: DHT22 on GPIO 16 (library *DHT sensor library for
-ESPx*), its measured calibration built in, and commands such as `help`, `status` and `cal soil air` in the Serial Monitor.
-It sends every value as it was measured, reports every pump run, and follows the Settings page. Copy
-`secrets.example.h` to `secrets.h`, fill in the Wi-Fi and `API_BASE`, then upload it.
+ESPx*), soil on GPIO 34, LDR on GPIO 35, water level on GPIO 32 (powered by GPIO 25), relay on GPIO 26, with its measured
+calibration built in. Copy `secrets.example.h` to `secrets.h` in that folder, fill in the Wi-Fi and `API_BASE`, then upload it.
+
+- Every sensor has its own id: `DHT22-01-T`, `DHT22-01-H`, `SOIL-01`, `LDR-01`, `LEVEL-01`. At every start, and after every
+  calibration, the ESP32 sends this list (pins, formulas, reference values) to `PUT /devices/esp32-field-01/sensors`.
+- Every 2 s it sends one reading with, for each sensor, its id, its raw number and its value, and the time of the
+  sample from the internet clock (NTP).
+- Serial Monitor commands: `help`, `status`, `sensors` (every sensor with id, pin, raw number and value),
+  `cal soil air`, `cal soil water`, `cal tank empty`, `cal tank full`, and against a reference instrument
+  `cal temp 25.4`, `cal hum 75.3`, `cal light 320`; `cal show`, `cal reset`.
+- It does not send an API key, so leave `API_KEY` in `.env` empty while it is used.
+
+The formulas, the references used for calibration and how the data is stored are in
+[docs/sensor-data.md](docs/sensor-data.md).
 
 ### Test the sensors first
 Upload `firmware/sensor_test/sensor_test.ino` and open the Serial Monitor at 115200. It needs no Wi-Fi and never starts the
@@ -80,10 +91,13 @@ needs it too. The dashboard sends it from its server, never from the browser. In
 | Method | Path | Used by | What it does |
 |---|---|---|---|
 | POST | `/readings/batch` | ESP32 | Saves the newest reading, plus any kept while offline |
-| POST | `/readings` | Tests, first firmware | Saves one reading |
+| POST | `/readings` | ESP32 (field_node), tests | Saves one reading: all sensors at the same time `ts`, best as `sensors: [{id, raw, value}]` |
 | GET | `/readings?device_id&from&to&limit&after_id` | Dashboard | History, oldest first. `after_id` gives only what is new |
 | GET | `/readings/series?device_id&from&to&points` | Dashboard | One real reading per time step, for charts over days or weeks |
 | GET | `/readings/latest?device_id` | Dashboard | Newest reading (live tiles) |
+| GET | `/readings/summary?device_id` | Dashboard | How many readings are stored, and how many with sensor ids and raw numbers |
+| PUT | `/devices/:id/sensors` | ESP32 (field_node) | The device's sensors: id, kind, pin, raw unit, unit, formula, calibration |
+| GET | `/devices/:id/sensors` | Dashboard | The same list, each sensor with its newest raw number and value |
 | GET | `/devices/:id/sync` | ESP32 | Pump command and settings, as `name=value` lines |
 | POST | `/command/:id/ack` | ESP32 | Answers an ON: `STARTED`, or `REFUSED` and why |
 | POST | `/irrigations` | ESP32 | Reports a finished pump run |
@@ -98,7 +112,24 @@ needs it too. The dashboard sends it from its server, never from the browser. In
 | GET | `/predictions?device_id&from&to` | Dashboard | Forecasts for predicted-vs-actual chart |
 | GET | `/stats/correlation?device_id&from&to` | Dashboard | Pearson matrix (default last 7 days) |
 | GET | `/health` | You | API + database check |
-| WS | `/live` (Socket.IO) | Dashboard | Events `reading`, `command`, `irrigation`, `alert` and `config` in real time |
+| WS | `/live` (Socket.IO) | Dashboard | Events `reading`, `command`, `irrigation`, `alert`, `config` and `sensors` in real time |
+
+### Readings with sensor ids
+```json
+{
+  "device_id": "esp32-field-01",
+  "ts": "2026-12-23T10:15:02.123Z",
+  "sensors": [
+    { "id": "DHT22-01-T", "raw": 275, "value": 27.5 },
+    { "id": "SOIL-01", "raw": 2431, "value": 53.0 }
+  ],
+  "pump_on": false, "state": "NO_ACTION", "sensor_fault": false
+}
+```
+Each value goes into the column of the sensor with that id (`temp_c` and `temp_raw`, and so on), and all of them get
+the one time `ts`. The API refuses with 400 an id the device has not listed, the same sensor twice, a raw number the
+sensor cannot give, a reading with both `sensors` and the old flat fields, and a `ts` more than 5 minutes in the future.
+An id that already belongs to another device is refused with 409. The old flat fields (`temp_c`, `soil_pct`, …) still work.
 
 ### Pump command rules
 - **ON** waters once, up to `soil_wet` (60 %) or for `max_pump_sec`, then the ESP32 is back in AUTO.
@@ -150,6 +181,8 @@ curl "http://localhost:3000/devices/esp32-field-01/sync"              # → cmd=
 | `light_lux` | lux | 0 |
 | `soil_pct` | % | 1 |
 | `tank_pct` | % | 0 |
+| `temp_raw`, `hum_raw` | tenths of a °C / % (the DHT22's own number) | 0 |
+| `soil_raw`, `light_raw`, `tank_raw` | ADC count, 0–4095 | 0 |
 
 `null` means the ESP32 had no value. The Serial Monitor prints `--` then, and so does the dashboard.
 
@@ -161,11 +194,14 @@ Be careful with `POST /readings` in Swagger: it stores a made-up reading next to
 firmware/field_node/        program for our own board
 firmware/smart_agriculture/ general program for the ESP32, keeps readings while offline
 firmware/sensor_test/       finds wiring faults and measures the calibration
-prisma/schema.prisma        tables: devices, readings, pump_commands, predictions, irrigations, alerts
+docs/sensor-data.md         sensor ids, formulas, calibration references, storage, graph
+scripts/copy-database.js    copies every table to another database (npm run db:copy)
+prisma/schema.prisma        tables: devices, sensors, readings, pump_commands, predictions, irrigations, alerts
 prisma/migrations/          SQL that creates them
 src/main.ts                 app start, validation, Swagger, listens on 0.0.0.0
 src/prisma/                 PrismaService (database connection)
-src/readings/               POST/GET readings
+src/readings/               POST/GET readings, summary
+src/sensors/                sensor list of each device, maps sensor ids to columns
 src/devices/                device list, settings, offline check
 src/command/                sync, ack, POST /pump, GET /pump/status
 src/irrigations/            POST/GET pump runs
@@ -193,3 +229,11 @@ $env:DATABASE_URL = $env:TEST_DATABASE_URL = "postgresql://USER:PASSWORD@localho
 npx prisma migrate deploy
 npm test
 ```
+
+### Keep the data in PostgreSQL on this laptop
+1. Make an empty database, for example `createdb -U postgres irrigation` (or in pgAdmin).
+2. In `.env`, put the address of the old database (Neon) in `FROM_DATABASE_URL` and the new one in `DATABASE_URL`:
+   `postgresql://postgres:<password>@localhost:5432/irrigation`.
+3. `npx prisma migrate deploy` makes the tables, then `npm run db:copy` copies every row, with the same ids and times.
+   It only copies into empty tables, so it never mixes two databases.
+4. Restart the API. New readings now go into the database on the laptop.
