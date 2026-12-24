@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Post, Query } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, Post, Query } from '@nestjs/common';
 import { ApiOperation, ApiQuery, ApiTags } from '@nestjs/swagger';
 import { NeedsApiKey } from '../api-key.guard';
 import { ReadingsService } from './readings.service';
@@ -13,7 +13,7 @@ export class ReadingsController {
 
   @Post()
   @NeedsApiKey()
-  @ApiOperation({ summary: 'Save one reading' })
+  @ApiOperation({ summary: 'Save one reading: all sensors at the same time, best with their sensor ids and raw numbers' })
   create(@Body() dto: CreateReadingDto) {
     return this.readings.create(dto);
   }
@@ -35,6 +35,14 @@ export class ReadingsController {
   @ApiOperation({ summary: 'One real reading per time step, for charts over days or weeks, with the lowest, average and highest value of all readings. null = no data in that step' })
   series(@Query() q: QuerySeriesDto) {
     return this.readings.series(q);
+  }
+
+  @Get('summary')
+  @ApiOperation({ summary: 'How many readings are stored, from when to when, and how many came with sensor ids and raw numbers' })
+  @ApiQuery({ name: 'device_id', required: true, example: 'esp32-field-01' })
+  summary(@Query('device_id') deviceId: string) {
+    if (!deviceId) throw new BadRequestException('device_id is required');
+    return this.readings.summary(deviceId);
   }
 
   @Get('latest')
