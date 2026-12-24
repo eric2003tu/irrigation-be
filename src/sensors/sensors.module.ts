@@ -1,11 +1,11 @@
 import { Module } from '@nestjs/common';
 import { DevicesModule } from '../devices/devices.module';
-import { SensorsController } from './sensors.controller';
+import { SensorsController, SensorsRegisterController } from './sensors.controller';
 import { SensorsService } from './sensors.service';
 
 @Module({
   imports: [DevicesModule],
-  controllers: [SensorsController],
+  controllers: [SensorsController, SensorsRegisterController],
   providers: [SensorsService],
   exports: [SensorsService],
 })
