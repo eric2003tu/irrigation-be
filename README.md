@@ -91,16 +91,18 @@ needs it too. The dashboard sends it from its server, never from the browser. In
 | Method | Path | Used by | What it does |
 |---|---|---|---|
 | POST | `/readings/batch` | ESP32 | Saves the newest reading, plus any kept while offline |
-| POST | `/readings` | ESP32 (field_node), tests | Saves one reading: all sensors at the same time `ts`, best as `sensors: [{id, raw, value}]` |
+| POST | `/readings` | ESP32 (field_node), tests | Saves one reading: all sensors at the same time `ts`, best as `sensors: [{id, raw, value}]`. Answers at once, see below |
 | GET | `/readings?device_id&from&to&limit&after_id` | Dashboard | History, oldest first. `after_id` gives only what is new |
 | GET | `/readings/series?device_id&from&to&points` | Dashboard | One real reading per time step, for charts over days or weeks |
 | GET | `/readings/latest?device_id` | Dashboard | Newest reading (live tiles) |
+| GET | `/readings/stream?device_id` | Dashboard | Server-Sent Events: event `reading` with the newest reading, then each new one the moment it arrives; `ping` every 15 s |
 | GET | `/readings/summary?device_id` | Dashboard | How many readings are stored, and how many with sensor ids and raw numbers |
 | PUT | `/devices/:id/sensors` | ESP32 (field_node) | The device's sensors: id, kind, pin, raw unit, unit, formula, calibration |
+| POST | `/sensors/register` | ESP32 (own sketch v9) | The same list with `device_id` in the body and `quantity` instead of `kind`. Answers at once, see below |
 | GET | `/devices/:id/sensors` | Dashboard | The same list, each sensor with its newest raw number and value |
 | GET | `/devices/:id/sync` | ESP32 | Pump command and settings, as `name=value` lines |
 | POST | `/command/:id/ack` | ESP32 | Answers an ON: `STARTED`, or `REFUSED` and why |
-| POST | `/irrigations` | ESP32 | Reports a finished pump run |
+| POST | `/irrigations` | ESP32 (field_node) | Reports a finished pump run. Firmware that does not call it gets its runs from its readings, see below |
 | GET | `/irrigations?device_id&from&to` | Dashboard | Pump runs: when, how long, why, soil before and after |
 | GET | `/alerts?device_id&open=true` | Dashboard | Problems, see below |
 | GET | `/devices` | Dashboard | All devices: online or not, open alerts |
@@ -113,6 +115,25 @@ needs it too. The dashboard sends it from its server, never from the browser. In
 | GET | `/stats/correlation?device_id&from&to` | Dashboard | Pearson matrix (default last 7 days) |
 | GET | `/health` | You | API + database check |
 | WS | `/live` (Socket.IO) | Dashboard | Events `reading`, `command`, `irrigation`, `alert`, `config` and `sensors` in real time |
+
+### A reading every second
+
+`POST /readings` answers `201` at once (with `id: null`) and saves the reading right after. The database (Neon)
+is far away and a save takes over a second, while the ESP32 waits for its answer only about one second; when it
+waited for the save, the reading was stored but the ESP32 printed "Not sent".
+
+- Wrong readings are still refused at once (`400`): the checks come before the answer.
+- The dashboard gets the reading at once too, through `GET /readings/stream`, not after the save.
+- The readings of one device are saved one after the other. What arrives during a save is saved next, together,
+  so slow saves never pile up and an alert never opens twice.
+- When a save fails (database away), the API logs it, and every following reading waits for the database before
+  the answer, so the ESP32 sees the error. When a save works again, it answers at once again.
+- `READINGS_WAIT_MS` in `.env`: how long to wait for the save before answering, 0 by default. With a local
+  database, `500` gives the stored `id` in the answer and still answers in time.
+- `GET /command` answers from memory too, in a few ms. When it waited for Neon (two questions, over a second),
+  the ESP32 gave up after 0.8 s while the ON was already used up, so "Water now" did nothing. The API keeps the
+  newest command of each device in memory (all commands are made and used through it) and writes "used" right
+  after the answer.
 
 ### Readings with sensor ids
 ```json
@@ -128,8 +149,40 @@ needs it too. The dashboard sends it from its server, never from the browser. In
 ```
 Each value goes into the column of the sensor with that id (`temp_c` and `temp_raw`, and so on), and all of them get
 the one time `ts`. The API refuses with 400 an id the device has not listed, the same sensor twice, a raw number the
-sensor cannot give, a reading with both `sensors` and the old flat fields, and a `ts` more than 5 minutes in the future.
-An id that already belongs to another device is refused with 409. The old flat fields (`temp_c`, `soil_pct`, …) still work.
+sensor cannot give, and a `ts` more than 5 minutes in the future. An id that already belongs to another device is
+refused with 409. The old flat fields (`temp_c`, `soil_pct`, …) still work. Ids may hold `/` (up to 64 characters),
+like `esp32-field-01/soil-cap`.
+
+**Both at once (own sketch v9).** v9 sends the flat fields and `sensors` in every reading, each sensor also with a
+`quality` ("ok", "stale (last good value)", "missing", "fault: …", not stored). The values are stored from the flat
+fields, as the ESP32 printed them on its Serial Monitor (light and tank without decimals), and the raw numbers from
+`sensors`. When the ids cannot be used (list not saved yet, or a raw number out of range), the reading is still
+stored, with its flat values and without raw numbers, and the API logs why at most once a minute.
+
+**`POST /sensors/register` (own sketch v9).** At every start v9 sends its 5 sensors with `quantity` (air
+temperature, relative humidity, soil moisture, illuminance, tank level) instead of `kind`, no `name`, and a
+`reference` in words. The API finds the kind from the quantity (or the id, or the unit), takes the quantity as the
+name and keeps the reference in `calibration.reference`. It waits only 3 s, and saving the list takes several trips
+to Neon, so the API checks the list, answers `201` at once, uses the ids for the next reading already, and saves the
+list in the background (again every 30 s if the database fails). The sensor lists are loaded when the API starts, so
+the first reading after a start does not wait for the database either.
+
+### Pump runs from the readings
+The own sketch (v8.5, v9) does not call `POST /irrigations`. It sends `pump_on: true` in a reading every second
+while it waters, and one more right after the pump stops. When a reading says off after readings that said on, the
+API stores that run itself:
+
+- start: one second before the first `pump_on` reading (the ESP32 sends it after the first second of watering);
+  length: from there to the last `pump_on` reading. It can be 1 s off the "PUMP OFF after N s" of the Serial Monitor.
+- source: `MANUAL` (or `PREDICTION`) when the ESP32 took an ON command just before, otherwise `RULE`.
+- stop reason: `CANCELLED` when OFF was pressed during the run, `SENSOR_FAULT`, `TANK_EMPTY` when the next state is
+  `LOCKED`, `TARGET_REACHED` when watering by itself reached `soil_stop`, otherwise `MAX_TIME`.
+- soil before and after: the readings just before and just after the run.
+- A single `pump_on` reading cannot be measured and is not a run. Readings that did not arrive (API restarting)
+  make a run shorter, as the API saw it.
+- At its start the API looks through the stored readings (the last 7 days, then only since the newest run it found)
+  for runs that ended while it was not running. Their `uid` starts with `readings:`.
+- A run the ESP32 reports itself with `POST /irrigations` replaces the same run found in its readings.
 
 ### Pump command rules
 - **ON** waters once, up to `soil_wet` (60 %) or for `max_pump_sec`, then the ESP32 is back in AUTO.
@@ -204,7 +257,7 @@ src/readings/               POST/GET readings, summary
 src/sensors/                sensor list of each device, maps sensor ids to columns
 src/devices/                device list, settings, offline check
 src/command/                sync, ack, POST /pump, GET /pump/status
-src/irrigations/            POST/GET pump runs
+src/irrigations/            POST/GET pump runs, and runs found in the readings
 src/alerts/                 alert rules and GET /alerts
 src/api-key.guard.ts        x-api-key check
 src/predictions/            POST/GET predictions + rule 5
