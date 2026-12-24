@@ -13,6 +13,7 @@
     "prisma:migrate": "prisma migrate dev",
     "prisma:deploy": "prisma migrate deploy",
     "prisma:studio": "prisma studio",
+    "db:copy": "node --env-file=.env scripts/copy-database.js",
     "postinstall": "prisma generate"
   },
   "dependencies": {
