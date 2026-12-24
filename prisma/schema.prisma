@@ -19,11 +19,12 @@ model Device {
   predictions Prediction[]
   irrigations Irrigation[]
   alerts      Alert[]
+  sensors     Sensor[]
 
   @@map("devices")
 }
 
-// One record per minute from the ESP32
+// One sample of all sensors, taken at the same moment (ts)
 model Reading {
   id          BigInt   @id @default(autoincrement())
   deviceId    String   @map("device_id")
@@ -33,6 +34,12 @@ model Reading {
   lightLux    Float?   @map("light_lux")
   soilPct     Float?   @map("soil_pct")
   tankPct     Float?   @map("tank_pct")
+  // What the sensors gave before conversion: ADC counts (0-4095) and DHT22 tenths. null = not sent
+  tempRaw     Int?     @map("temp_raw")
+  humRaw      Int?     @map("hum_raw")
+  soilRaw     Int?     @map("soil_raw")
+  lightRaw    Int?     @map("light_raw")
+  tankRaw     Int?     @map("tank_raw")
   pumpOn      Boolean  @default(false) @map("pump_on")
   state       String? // NO_ACTION, IRRIGATE_SOON, IRRIGATE_NOW, LOCKED
   sensorFault Boolean  @default(false) @map("sensor_fault")
@@ -43,6 +50,35 @@ model Reading {
   @@unique([deviceId, uid])
   @@index([deviceId, ts])
   @@map("readings")
+}
+
+enum SensorKind {
+  TEMP // air temperature, value in temp_c
+  HUM // air humidity, value in hum_pct
+  SOIL // soil moisture, value in soil_pct
+  LIGHT // light, value in light_lux
+  TANK // water level, value in tank_pct
+}
+
+// The sensors of a device, as the ESP32 lists them: unique id, conversion and calibration
+model Sensor {
+  id           String     @id // unique, e.g. "SOIL-01"; the ESP32 sends it with every value
+  deviceId     String     @map("device_id")
+  kind         SensorKind
+  name         String
+  model        String
+  pin          String
+  rawUnit      String     @map("raw_unit")
+  unit         String
+  formula      String
+  calibration  Json? // reference values and the numbers measured at them
+  calibratedAt DateTime?  @map("calibrated_at") // null = values built into the firmware
+  updatedAt    DateTime   @updatedAt @map("updated_at")
+
+  device Device @relation(fields: [deviceId], references: [id])
+
+  @@unique([deviceId, kind])
+  @@map("sensors")
 }
 
 enum PumpMode {
