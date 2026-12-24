@@ -5,7 +5,8 @@ import { Server } from 'socket.io';
  * Socket.IO namespace /live.
  * The dashboard connects with: io('http://<laptop-ip>:3000/live')
  * Events: "reading" (new sensor reading), "command" (new or answered pump command),
- * "irrigation" (finished pump run), "alert" (opened or resolved), "config" (settings changed)
+ * "irrigation" (finished pump run), "alert" (opened or resolved), "config" (settings changed),
+ * "sensors" (the ESP32 listed its sensors again, for example after a calibration)
  */
 @WebSocketGateway({ namespace: 'live', cors: { origin: '*' } })
 export class LiveGateway {
@@ -30,5 +31,9 @@ export class LiveGateway {
 
   emitConfig(config: unknown) {
     this.server?.emit('config', config);
+  }
+
+  emitSensors(sensors: unknown) {
+    this.server?.emit('sensors', sensors);
   }
 }
