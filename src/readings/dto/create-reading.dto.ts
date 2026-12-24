@@ -6,6 +6,24 @@ import {
 
 export const STATES = ['NO_ACTION', 'IRRIGATE_SOON', 'IRRIGATE_NOW', 'LOCKED'] as const;
 
+/** One value with the id of the sensor that measured it. */
+export class SensorValueDto {
+  @ApiProperty({ example: 'SOIL-01', description: 'An id the device listed with PUT /devices/:id/sensors' })
+  @IsString()
+  @MaxLength(32)
+  id: string;
+
+  @ApiPropertyOptional({ example: 1520, nullable: true, description: 'What the sensor gave before conversion (ADC count, or tenths for the DHT22)' })
+  @IsOptional()
+  @IsInt()
+  raw?: number | null;
+
+  @ApiPropertyOptional({ example: 92.6, nullable: true, description: 'The value in its unit. null = sensor failed or not calibrated' })
+  @IsOptional()
+  @IsNumber()
+  value?: number | null;
+}
+
 /** The sensor values of one reading (snake_case). null = sensor failed. */
 export class ReadingValuesDto {
   @ApiPropertyOptional({ example: 'a1b2c3d4-17', description: 'Unique id, so a reading sent twice is stored once' })
@@ -25,6 +43,17 @@ export class ReadingValuesDto {
   @IsOptional()
   @IsISO8601()
   ts?: string;
+
+  @ApiPropertyOptional({
+    type: [SensorValueDto],
+    description: 'All values with their sensor ids and raw numbers. Instead of temp_c, hum_pct, light_lux, soil_pct and tank_pct',
+  })
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(16)
+  @ValidateNested({ each: true })
+  @Type(() => SensorValueDto)
+  sensors?: SensorValueDto[];
 
   @ApiPropertyOptional({ example: 27.4, nullable: true })
   @IsOptional()
