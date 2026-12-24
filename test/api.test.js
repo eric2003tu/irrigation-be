@@ -13,8 +13,8 @@ const KEY = 'test-key';
 const run = Date.now().toString(36);
 let api, db;
 
-async function call(method, route, body, key = KEY) {
-  const res = await fetch(`http://127.0.0.1:${PORT}${route}`, {
+async function call(method, route, body, key = KEY, port = PORT) {
+  const res = await fetch(`http://127.0.0.1:${port}${route}`, {
     method,
     headers: { 'content-type': 'application/json', ...(key && { 'x-api-key': key }) },
     body: body && JSON.stringify(body),
@@ -35,18 +35,36 @@ const sync = async (id) => Object.fromEntries((await call('GET', `/devices/${id}
 const openAlerts = async (id) => (await call('GET', `/alerts?device_id=${id}&open=true`)).data.map((a) => a.type).sort();
 const forecast = async (id, soil) => (await call('POST', '/predictions', { device_id: id, soil_pct_pred: soil, model_version: 'test' })).data.command_issued;
 
-before(async () => {
-  if (!url) return;
-  const env = { ...process.env, DATABASE_URL: url, PORT: String(PORT), API_KEY: KEY };
-  api = spawn(process.execPath, [path.join(__dirname, '../dist/main.js')], { env, stdio: ['ignore', 'ignore', 'inherit'] });
-  const { PrismaClient } = require('@prisma/client');
-  db = new PrismaClient({ datasourceUrl: url });
+/** Starts dist/main.js on the test database. */
+async function startApi(port, env = {}) {
+  const child = spawn(process.execPath, [path.join(__dirname, '../dist/main.js')], {
+    env: { ...process.env, DATABASE_URL: url, PORT: String(port), API_KEY: KEY, ...env },
+    stdio: ['ignore', 'ignore', 'inherit'],
+  });
   for (let i = 0; i < 100; i++) {
-    if (api.exitCode !== null) throw new Error('The API stopped during start');
-    try { if ((await call('GET', '/health')).status === 200) return; } catch {}
+    if (child.exitCode !== null) throw new Error('The API stopped during start');
+    try { if ((await call('GET', '/health', undefined, KEY, port)).status === 200) return child; } catch {}
     await new Promise((r) => setTimeout(r, 200));
   }
+  child.kill();
   throw new Error('The API did not start');
+}
+
+/** Asks again until fn gives something, for what the API saves after its answer. */
+async function until(fn, ms = 8000) {
+  for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 100))) {
+    const v = await fn();
+    if (v) return v;
+  }
+  throw new Error('Timed out');
+}
+
+before(async () => {
+  if (!url) return;
+  // These tests read what they just sent, so this API waits for each save before it answers
+  api = await startApi(PORT, { READINGS_WAIT_MS: '10000' });
+  const { PrismaClient } = require('@prisma/client');
+  db = new PrismaClient({ datasourceUrl: url });
 });
 
 after(async () => {
@@ -152,6 +170,44 @@ test('pump runs: source comes from the command, repeats are stored once, no effe
   assert.equal((await call('GET', `/irrigations?device_id=${id}`)).data.length, 2);
 });
 
+test('pump runs are found in the readings when the firmware does not report them (v8.5, v9)', { skip }, async () => {
+  const id = newDevice();
+  const base = Date.now();
+  const ts = (s) => new Date(base + s * 1000).toISOString();
+  const send = (s, pump_on, soil_pct) => call('POST', '/readings', { device_id: id, ...(s != null && { ts: ts(s) }), ...values({ pump_on, soil_pct }) });
+  const runs = () => call('GET', `/irrigations?device_id=${id}`).then((r) => r.data);
+  const fields = (r) => [r.startedAt, r.durationSec, r.source, r.soilBefore, r.soilAfter, r.stopReason];
+
+  // Watering by itself: a pump_on reading every second, then one that says off
+  await send(-90, false, 30);
+  for (let s = -89; s <= -80; s++) await send(s, true, 30 + (s + 89) * 2); // soil 30 -> 48 %
+  await send(-79, false, 47);
+  const [found] = await until(async () => (await runs()).length === 1 && runs());
+  assert.deepEqual(fields(found), [ts(-90), 10, 'RULE', 30, 47, 'TARGET_REACHED']);
+
+  // One pump_on reading alone cannot be measured, so it is not a run
+  await send(-70, true, 40);
+  await send(-69, false, 40);
+
+  // Firmware that reports its runs itself: its run replaces the one found in the readings
+  for (let s = -60; s <= -51; s++) await send(s, true, 40);
+  await send(-50, false, 40);
+  await until(async () => (await runs()).length === 2);
+  const age_sec = Math.round((Date.now() - (base - 61_000)) / 1000);
+  await call('POST', '/irrigations', { device_id: id, uid: 'fw-1', age_sec, duration_sec: 10, soil_before: 40, soil_after: 40, stop_reason: 'MAX_TIME' });
+  assert.deepEqual((await runs()).map((r) => r.uid), [`readings:${Date.parse(ts(-89))}`, 'fw-1']);
+
+  // 'Water now': the run gets the command, also when the readings carry the server time
+  await call('POST', '/pump', { device_id: id, mode: 'ON' });
+  assert.equal((await call('GET', `/command?device_id=${id}`)).data, 'ON');
+  for (let i = 0; i < 3; i++) await send(null, true, 40);
+  await send(null, false, 41);
+  const manual = await until(async () => (await runs()).find((r) => r.source === 'MANUAL'));
+  assert.equal(manual.stopReason, 'MAX_TIME');
+  assert.ok(manual.commandId > 0 && manual.durationSec >= 1 && manual.durationSec <= 5, JSON.stringify(manual));
+  assert.equal((await runs()).length, 3);
+});
+
 test('settings reach the ESP32, and impossible settings are refused', { skip }, async () => {
   const id = newDevice();
   await sync(id);
@@ -248,7 +304,6 @@ test('unknown or mixed-up sensor ids are refused, so no value lands in the wrong
   const unknown = await send({ sensors: [{ id: 'SOIL-99', raw: 1500, value: 50 }] });
   assert.equal(unknown.status, 400);
   assert.match(unknown.data.message, /Unknown sensor id SOIL-99/);
-  assert.equal((await send({ sensors: [{ id: `${id}-S`, raw: 1500, value: 50 }], soil_pct: 50 })).status, 400); // both formats at once
   assert.equal((await send({ sensors: [{ id: `${id}-S`, raw: 1500, value: 50 }, { id: `${id}-S`, raw: 1501, value: 50 }] })).status, 400);
   assert.equal((await send({ sensors: [{ id: `${id}-S`, raw: 5000, value: 50 }] })).status, 400); // no 12-bit ADC gives 5000
   assert.equal((await send({ sensors: [{ id: `${id}-T`, raw: 265, value: 126.5 }] })).status, 400);
@@ -270,6 +325,78 @@ test('unknown or mixed-up sensor ids are refused, so no value lands in the wrong
   assert.equal((await send({ sensors: [{ id: `${id}-S`, raw: 3650, value: 0 }] })).status, 201);
 });
 
+test('firmware v9: POST /sensors/register, then readings with the plain values and the sensor ids together', { skip }, async () => {
+  const id = newDevice();
+  const info = (name, quantity, unit, calibration, reference, pin = 'GPIO34 (ADC1_CH6)') => ({
+    id: `${id}/${name}`, model: `${name} model`, quantity, pin, raw_unit: 'ADC 0-4095', unit, formula: 'f(raw)', calibration, reference,
+  });
+  const list = [
+    info('dht22-temp', 'air temperature', 'degC', { offset: 0 }, 'factory calibration, datasheet +/-0.5 degC', 'GPIO16'),
+    info('dht22-hum', 'relative humidity', '%RH', { offset: 0 }, 'factory calibration, datasheet +/-2 %RH', 'GPIO16'),
+    info('soil-cap', 'soil moisture', '%', { raw_dry: 3650, raw_wet: 1350 }, 'dry air = 0 %, water up to the line = 100 %'),
+    info('ldr', 'illuminance', 'lux', { B: 4.88, m: -0.7 }, 'GL5528 datasheet: 10-20 kOhm at 10 lux'),
+    info('water-level', 'tank level', '%', { raw_empty: 100, raw_full: 900 }, 'probe dry = 0 %, traces submerged = 100 %', 'GPIO32 (ADC1_CH4), power GPIO25'),
+  ];
+  const entry = (name, raw, value, quality = 'ok') => ({ id: `${id}/${name}`, raw, value, quality });
+  // Exactly what v9 sends every second: the plain values (light and tank without decimals) and the list
+  const reading = () => ({
+    device_id: id, temp_c: 23.1, hum_pct: 78, light_lux: 71, soil_pct: 40, tank_pct: 20, pump_on: false, state: 'NO_ACTION', sensor_fault: false,
+    sensors: [
+      entry('dht22-temp', 231, 23.1), entry('dht22-hum', 780, 78.0, 'stale (last good value)'), entry('soil-cap', 2730, 40.0),
+      entry('ldr', 2963, 71.4), entry('water-level', 256, 19.5),
+    ],
+  });
+  const newest = async () => (await call('GET', `/readings/latest?device_id=${id}`)).data;
+  const columns = (r) => [r.tempC, r.humPct, r.lightLux, r.soilPct, r.tankPct, r.tempRaw, r.humRaw, r.soilRaw, r.lightRaw, r.tankRaw];
+
+  // Before the list is there (or while it fails), the reading is stored with the plain values, without raw numbers
+  assert.equal((await call('POST', '/readings', reading())).status, 201);
+  assert.deepEqual(columns(await newest()), [23.1, 78, 71, 40, 20, null, null, null, null, null]);
+
+  const reg = await call('POST', '/sensors/register', { device_id: id, firmware: 'v9', sensors: list });
+  assert.equal(reg.status, 201);
+  assert.deepEqual(reg.data.sensors.map((s) => s.kind), ['TEMP', 'HUM', 'SOIL', 'LIGHT', 'TANK']);
+
+  // The next reading has its raw numbers at once; the values stay as the ESP32 printed them
+  assert.equal((await call('POST', '/readings', reading())).status, 201);
+  assert.deepEqual(columns(await newest()), [23.1, 78, 71, 40, 20, 231, 780, 2730, 2963, 256]);
+  // A sensor without a raw number (missing) keeps the plain value
+  const missing = reading();
+  missing.sensors[2] = entry('soil-cap', null, null, 'missing');
+  missing.soil_pct = null;
+  assert.equal((await call('POST', '/readings', missing)).status, 201);
+  assert.deepEqual(columns(await newest()).slice(3, 8), [null, 20, 231, 780, null]);
+
+  // The list is saved after the answer: kind and name from quantity, the reference kept with the calibration
+  const saved = await until(async () => {
+    const r = (await call('GET', `/devices/${id}/sensors`)).data;
+    return r.length === 5 && r;
+  });
+  const tank = saved.find((s) => s.kind === 'TANK');
+  assert.equal(tank.id, `${id}/water-level`);
+  assert.equal(tank.name, 'Tank level');
+  assert.equal(tank.pin, 'GPIO32 (ADC1_CH4), power GPIO25');
+  assert.deepEqual(tank.calibration, { raw_empty: 100, raw_full: 900, reference: 'probe dry = 0 %, traces submerged = 100 %' });
+  assert.equal(saved.find((s) => s.kind === 'TEMP').unit, 'degC');
+
+  // At the next start the list comes again and replaces the old one
+  assert.equal((await call('POST', '/sensors/register', { device_id: id, firmware: 'v9', sensors: list.slice(0, 4) })).status, 201);
+  await until(async () => (await call('GET', `/devices/${id}/sensors`)).data.length === 4);
+
+  // A wrong raw number in the list cannot move a value: the plain values are stored without raw numbers
+  const bad = reading();
+  bad.sensors[2] = entry('soil-cap', 5000, 40);
+  assert.equal((await call('POST', '/readings', bad)).status, 201);
+  assert.deepEqual(columns(await newest()).slice(0, 8), [23.1, 78, 71, 40, 20, null, null, null]);
+
+  // Refused at once: a sensor nobody can place, the same sensor twice, an id with spaces
+  const register = (sensors) => call('POST', '/sensors/register', { device_id: id, sensors });
+  assert.equal((await register([{ ...list[0], quantity: 'wind speed', id: `${id}/anemometer`, unit: 'm/s' }])).status, 400);
+  assert.equal((await register([list[0], list[0]])).status, 400);
+  assert.equal((await register([{ ...list[0], id: 'bad id!' }])).status, 400);
+  assert.equal((await call('POST', '/sensors/register', { device_id: id, sensors: list }, null)).status, 401);
+});
+
 test('after the database dropped all connections, one round of requests gets 503 and the next works', { skip }, async () => {
   const many = () => Promise.all(Array.from({ length: 8 }, () => call('GET', '/devices')));
   await many();
@@ -277,4 +404,65 @@ test('after the database dropped all connections, one round of requests gets 503
   assert.equal((await call('GET', '/devices')).status, 503);
   await new Promise((r) => setTimeout(r, 500));
   assert.deepEqual((await many()).map((r) => r.status), Array(8).fill(200));
+});
+
+test('POST /readings answers before the save, the stream has the reading at once, and alerts still open once', { skip }, async () => {
+  const port = PORT - 1;
+  const fast = await startApi(port, { READINGS_WAIT_MS: '0' }); // like the API in the field
+  const stop = new AbortController();
+  try {
+    const id = newDevice();
+    const post = (body) => call('POST', '/readings', { device_id: id, ...body }, KEY, port);
+    assert.equal((await post(values({ ts: new Date(Date.now() + 3600_000).toISOString() }))).status, 400); // still checked first
+
+    // Listen like the dashboard: every "reading" event of this device
+    const res = await fetch(`http://127.0.0.1:${port}/readings/stream?device_id=${id}`, { signal: stop.signal });
+    assert.match(res.headers.get('content-type'), /text\/event-stream/);
+    const streamed = [];
+    (async () => {
+      let text = '';
+      for await (const chunk of res.body) {
+        text += Buffer.from(chunk).toString();
+        for (let end; (end = text.indexOf('\n\n')) >= 0; text = text.slice(end + 2)) {
+          const lines = text.slice(0, end).split('\n');
+          const data = lines.find((l) => l.startsWith('data: '));
+          if (lines.includes('event: reading') && data) streamed.push(JSON.parse(data.slice(6)));
+        }
+      }
+    })().catch(() => undefined);
+    await new Promise((r) => setTimeout(r, 300));
+
+    // Three readings at almost the same time, as when each save takes longer than a second
+    const bad = values({ tank_pct: 5, soil_pct: 10, temp_c: null });
+    const times = [2, 1, 0].map((s) => new Date(Date.now() - s * 1000).toISOString());
+    const answers = await Promise.all(times.map((ts, i) => post({ ...bad, ts, uid: `${id}-${i}` })));
+    assert.deepEqual(answers.map((a) => [a.status, a.data.id, a.data.soilPct, a.data.ts]), times.map((ts) => [201, null, 10, ts]));
+
+    const live = await until(() => streamed.length >= 3 && streamed);
+    assert.deepEqual(live.map((r) => r.ts).sort(), times);
+    const rows = await until(async () => { const r = (await call('GET', `/readings?device_id=${id}`)).data; return r.length === 3 && r; });
+    assert.deepEqual(rows.map((r) => r.ts), times); // the time of arrival, not of the save
+    await until(async () => (await openAlerts(id)).length === 3);
+    await new Promise((r) => setTimeout(r, 500));
+    assert.deepEqual((await call('GET', `/alerts?device_id=${id}`)).data.map((a) => a.type).sort(), ['DHT_SENSOR_FAULT', 'SOIL_CRITICAL', 'TANK_EMPTY']);
+
+    // Sent twice (same uid): answered again, stored once
+    assert.equal((await post({ ...bad, ts: times[2], uid: `${id}-2` })).status, 201);
+    await new Promise((r) => setTimeout(r, 500));
+    assert.equal((await call('GET', `/readings/summary?device_id=${id}`)).data.total, 3);
+  } finally {
+    stop.abort();
+    fast.kill();
+  }
+});
+
+test('GET /command gives an ON once, also to two questions at the same time, and stores that it was used', { skip }, async () => {
+  const id = newDevice();
+  const { data: on } = await call('POST', '/pump', { device_id: id, mode: 'ON' });
+  const answers = await Promise.all([1, 2, 3].map(() => call('GET', `/command?device_id=${id}`)));
+  assert.deepEqual(answers.map((a) => a.data).sort(), ['AUTO', 'AUTO', 'ON']);
+  await until(async () => (await db.pumpCommand.findUnique({ where: { id: on.id } })).consumedAt);
+  assert.equal((await call('GET', `/pump/status?device_id=${id}`)).data.mode, 'AUTO');
+  await call('POST', '/pump', { device_id: id, mode: 'OFF' });
+  assert.equal((await call('GET', `/command?device_id=${id}`)).data, 'OFF');
 });
