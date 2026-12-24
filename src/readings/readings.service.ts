@@ -1,12 +1,13 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
+import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { Prisma, type Reading } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
-import { LiveGateway } from '../live/live.gateway';
+import { LiveGateway, type LiveReading } from '../live/live.gateway';
 import { toJson } from '../common';
 import { AlertsService } from '../alerts/alerts.service';
 import { checkReading } from '../alerts/alert-rules';
 import { DevicesService } from '../devices/devices.service';
 import { SensorsService } from '../sensors/sensors.service';
+import { IrrigationsService } from '../irrigations/irrigations.service';
 import { CreateReadingDto, CreateReadingsBatchDto, ReadingValuesDto } from './dto/create-reading.dto';
 import { QueryReadingsDto } from './dto/query-readings.dto';
 import { QuerySeriesDto } from './dto/query-series.dto';
@@ -24,29 +25,58 @@ const FLAT = ['temp_c', 'hum_pct', 'light_lux', 'soil_pct', 'tank_pct'] as const
 /** A reading sent with sensor ids and raw numbers. */
 const HAS_RAW = { OR: Object.keys(RAWS).map((k) => ({ [k]: { not: null } })) };
 
+type Queued = { row: Prisma.ReadingCreateManyInput; sentLive: boolean; done: (row: Reading | null) => void; failed: (e: unknown) => void };
+
 @Injectable()
 export class ReadingsService {
+  private readonly logger = new Logger(ReadingsService.name);
+  /** Readings waiting for the database, per device */
+  private queues = new Map<string, Queued[]>();
+  /** The last save failed: until one works again, every reading waits for the database before the answer. */
+  private failing = false;
+  /** When the last "stored without raw numbers" warning was logged, per device */
+  private warned = new Map<string, number>();
+
   constructor(
     private prisma: PrismaService,
     private live: LiveGateway,
     private devices: DevicesService,
     private alerts: AlertsService,
     private sensors: SensorsService,
+    private irrigations: IrrigationsService,
   ) {}
 
+  /**
+   * One reading from the ESP32. The checks come first, so a wrong reading is still refused, and the dashboards get
+   * the reading at once. The answer goes back before the database is done (READINGS_WAIT_MS): Neon is far away and
+   * takes over a second, while the ESP32 waits for its answer only about one second.
+   */
   async create(dto: CreateReadingDto) {
-    const [row] = await this.save(dto.device_id, [dto]);
-    return toJson(row ?? (await this.prisma.reading.findFirst({ where: { deviceId: dto.device_id, uid: dto.uid } })));
+    const [row] = await this.prepare(dto.device_id, [dto]);
+    const reading = { id: null, ...row, uid: row.uid ?? null, ts: (row.ts as Date).toISOString() };
+    const fast = !this.failing; // after a failed save every reading waits, so the ESP32 hears about it
+    if (fast && Date.now() - (row.ts as Date).getTime() < LIVE_MS) this.live.emitReading(reading as unknown as LiveReading);
+    const saved = this.enqueue(dto.device_id, row, fast);
+    saved.catch(() => undefined); // logged in drain()
+
+    const wait = fast ? Number(process.env.READINGS_WAIT_MS) || 0 : Infinity;
+    if (wait <= 0) return reading;
+    let timer: NodeJS.Timeout | undefined;
+    const late = Symbol('late');
+    const stored = wait === Infinity ? await saved
+      : await Promise.race([saved, new Promise<typeof late>((r) => (timer = setTimeout(() => r(late), wait)))]).finally(() => clearTimeout(timer));
+    if (stored === late) return reading;
+    return toJson(stored ?? (await this.prisma.reading.findFirst({ where: { deviceId: dto.device_id, uid: dto.uid } })));
   }
 
   async createBatch(dto: CreateReadingsBatchDto) {
-    const rows = await this.save(dto.device_id, dto.readings);
-    return { received: dto.readings.length, saved: rows.length };
+    const rows = await this.prepare(dto.device_id, dto.readings);
+    const saved = await Promise.all(rows.map((row) => this.enqueue(dto.device_id, row, false)));
+    return { received: dto.readings.length, saved: saved.filter(Boolean).length };
   }
 
-  /** Returns the rows that were new. Readings that were already stored are skipped. */
-  private async save(deviceId: string, values: ReadingValuesDto[]) {
-    const config = await this.devices.markSeen(deviceId);
+  /** Checks the readings and fixes their time on arrival, so a later save does not move it. */
+  private async prepare(deviceId: string, values: ReadingValuesDto[]) {
     const now = Date.now();
     const data: Prisma.ReadingCreateManyInput[] = [];
     for (const v of values) {
@@ -63,26 +93,78 @@ export class ReadingsService {
         sensorFault: v.sensor_fault ?? false,
       });
     }
+    return data;
+  }
+
+  /** The stored row, or null when it was stored before (same uid). */
+  private enqueue(deviceId: string, row: Prisma.ReadingCreateManyInput, sentLive: boolean) {
+    return new Promise<Reading | null>((done, failed) => {
+      const item = { row, sentLive, done, failed };
+      const queue = this.queues.get(deviceId);
+      if (queue) return void queue.push(item);
+      this.queues.set(deviceId, [item]);
+      void this.drain(deviceId);
+    });
+  }
+
+  /**
+   * Saves the readings of one device one after the other. What arrives during a save is saved next, together, so
+   * slow saves never pile up and two saves never open the same alert twice.
+   */
+  private async drain(deviceId: string) {
+    const queue = this.queues.get(deviceId)!;
+    while (queue.length) {
+      const items = queue.splice(0);
+      try {
+        const rows = await this.save(deviceId, items.map((i) => i.row), items.every((i) => i.sentLive));
+        this.failing = false;
+        const key = (ts: Date | string, uid?: string | null) => `${new Date(ts).getTime()} ${uid ?? ''}`;
+        const byKey = new Map(rows.map((r) => [key(r.ts, r.uid), r]));
+        for (const i of items) i.done(byKey.get(key(i.row.ts!, i.row.uid)) ?? null);
+      } catch (e) {
+        this.failing = true;
+        const why = String((e as Error)?.message ?? e).trim().split('\n').filter(Boolean).pop(); // Prisma: the last line says why
+        this.logger.error(`Could not save ${items.length} ${items.length === 1 ? 'reading' : 'readings'} of ${deviceId}: ${why}`);
+        for (const i of items) i.failed(e);
+      }
+    }
+    this.queues.delete(deviceId);
+  }
+
+  /** Returns the rows that were new. Readings that were already stored are skipped. */
+  private async save(deviceId: string, data: Prisma.ReadingCreateManyInput[], sentLive: boolean) {
+    const config = await this.devices.markSeen(deviceId);
     const rows = await this.prisma.reading.createManyAndReturn({ data, skipDuplicates: true });
+    this.irrigations.afterReadings(deviceId, rows); // a pump run that just ended is stored, in the background
     const newest = rows.reduce((a, b) => (b.ts > a.ts ? b : a), rows[0]);
-    if (newest && now - newest.ts.getTime() < LIVE_MS) {
-      this.live.emitReading(toJson(newest));
+    if (newest && Date.now() - newest.ts.getTime() < LIVE_MS) {
+      if (!sentLive) this.live.emitReading(toJson(newest) as unknown as LiveReading);
       await this.alerts.apply(deviceId, checkReading(newest, config));
     }
     return rows;
   }
 
-  /** The values of a reading by column: from the sensor list with ids, or from the older flat fields. */
-  private columns(deviceId: string, v: ReadingValuesDto) {
-    if (!v.sensors) {
-      return {
-        tempC: v.temp_c ?? null, humPct: v.hum_pct ?? null, lightLux: v.light_lux ?? null, soilPct: v.soil_pct ?? null, tankPct: v.tank_pct ?? null,
-      };
+  /**
+   * The values of a reading by column. With a sensor list (ids), each value goes to the column of the sensor that
+   * measured it, with its raw number. Firmware v9 sends both: the plain values are stored as sent (same decimals as
+   * its Serial Monitor) and the list adds the raw numbers. When the ids cannot be used (list not there yet), the
+   * plain values are stored without raw numbers instead of losing the reading.
+   */
+  private async columns(deviceId: string, v: ReadingValuesDto) {
+    const flat = { tempC: v.temp_c ?? null, humPct: v.hum_pct ?? null, lightLux: v.light_lux ?? null, soilPct: v.soil_pct ?? null, tankPct: v.tank_pct ?? null };
+    if (!v.sensors) return flat;
+    if (!FLAT.some((f) => v[f] !== undefined)) return this.sensors.columns(deviceId, v.sensors);
+    try {
+      const byId = await this.sensors.columns(deviceId, v.sensors);
+      return { ...byId, ...Object.fromEntries(Object.entries(flat).map(([k, x]) => [k, x ?? byId[k as keyof typeof flat]])) };
+    } catch (e) {
+      const now = Date.now();
+      if (now - (this.warned.get(deviceId) ?? 0) > 60_000) {
+        this.warned.set(deviceId, now);
+        this.logger.warn(`Readings of ${deviceId} are stored without raw numbers: ${String((e as Error).message).trim().split('\n').pop()}`);
+      }
+      return flat;
     }
-    if (FLAT.some((f) => v[f] !== undefined)) {
-      throw new BadRequestException('Send the values either in sensors or as temp_c, hum_pct, light_lux, soil_pct and tank_pct, not both');
-    }
-    return this.sensors.columns(deviceId, v.sensors);
   }
 
   /** How many readings a device has stored, and how many of them came with sensor ids and raw numbers. */
@@ -142,11 +224,14 @@ export class ReadingsService {
   }
 
   async latest(deviceId?: string) {
-    const row = await this.prisma.reading.findFirst({
-      where: { deviceId },
-      orderBy: { ts: 'desc' },
-    });
+    const row = await this.newest(deviceId);
     if (!row) throw new NotFoundException('No readings yet');
-    return toJson(row);
+    return row;
+  }
+
+  /** The newest stored reading, or null when there is none. */
+  async newest(deviceId?: string) {
+    const row = await this.prisma.reading.findFirst({ where: { deviceId }, orderBy: { ts: 'desc' } });
+    return row ? (toJson(row) as unknown as LiveReading) : null;
   }
 }
